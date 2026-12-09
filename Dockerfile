@@ -1,4 +1,7 @@
-FROM debian:13.2-slim
+# Debian 13.8 (trixie) slim, pinned by multi-arch index digest so builds use
+# the exact base that was scanned. Bump tag and digest together:
+#   docker buildx imagetools inspect debian:<tag>
+FROM debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 # Prevent interactive prompts
 ENV DEBIAN_FRONTEND=noninteractive
