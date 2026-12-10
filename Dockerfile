@@ -7,6 +7,7 @@ RUN apt-get update -qq && \
     apt-get install -y --no-install-recommends \
     dbus \
     gettext-base \
+    kbd \
     libgl1-mesa-dri=25.* \
     libinput10 \
     udev \
