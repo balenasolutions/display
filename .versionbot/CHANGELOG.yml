@@ -1,4 +1,68 @@
 - commits:
+    - subject: "docs: Note that weston-terminal is not included"
+      hash: b9b89861ce21662cf9c6be8fda05fd47199c258f
+      body: |
+        In desktop mode with a panel, Weston adds a default Terminal launcher
+        when weston.ini has no [launcher] sections. The block no longer ships
+        weston-terminal, so the launcher does nothing.
+      footer:
+        Change-type: patch
+        change-type: patch
+        Signed-off-by: rahul-thakoor <13220877+rahul-thakoor@users.noreply.github.com>
+        signed-off-by: rahul-thakoor <13220877+rahul-thakoor@users.noreply.github.com>
+      author: Rahul Thakoor
+      nested: []
+    - subject: Build Weston 16.0.1 from source to fix mouse crash on Raspberry Pi
+      hash: 298be753e9d5736bb5769ee60cfc44da189c2595
+      body: |
+        Debian trixie's Weston 14.0.2 aborts with assert(fb) in
+        drm_output_find_plane_for_view (state-propose.c) when the mouse moves on
+        a Raspberry Pi. The assert was removed upstream after 14.x. Trixie has
+        no newer Weston, so build 16.0.1 from source in a separate stage.
+
+        - Build only the DRM backend, GL renderer, kiosk and desktop shells and
+          weston-debug, install them under /usr/local and copy them into the
+          runtime image.
+        - Take wayland-protocols >= 1.46 from trixie-backports; it is only
+          needed at build time.
+        - Keep runtime libraries (glibc, Mesa, libdrm, libinput, ...) as trixie
+          packages, and fail the build if a Weston binary has an unresolved
+          library.
+        - Pass dpkg-buildflags to meson with
+          DEB_BUILD_MAINT_OPTIONS=hardening=+all.
+        - Use one DEBIAN_BASE build arg so both stages share the pinned base.
+
+        Dropping Debian's weston package also drops the RDP, VNC and PipeWire
+        backends' dependencies (FreeRDP, FFmpeg, mbed TLS, librabbitmq), which
+        carried critical CVEs, three of them with no Debian fix.
+
+        Fixes #9
+      footer:
+        Change-type: minor
+        change-type: minor
+        Signed-off-by: rahul-thakoor <13220877+rahul-thakoor@users.noreply.github.com>
+        signed-off-by: rahul-thakoor <13220877+rahul-thakoor@users.noreply.github.com>
+      author: Rahul Thakoor
+      nested: []
+    - subject: Pin Debian base image to 13.8-slim by digest
+      hash: 9e932d47c9662a50b3a461ee93b6af470965200f
+      body: |
+        debian:13.2-slim carries perl, glibc and OpenSSL versions with critical
+        CVEs that are fixed in later trixie point releases. Move to 13.8-slim
+        (2026-11-23 build) and pin the multi-arch index digest so every build
+        uses the same base. The tag is kept for readability; the digest is what
+        Docker resolves.
+      footer:
+        Change-type: patch
+        change-type: patch
+        Signed-off-by: rahul-thakoor <13220877+rahul-thakoor@users.noreply.github.com>
+        signed-off-by: rahul-thakoor <13220877+rahul-thakoor@users.noreply.github.com>
+      author: Rahul Thakoor
+      nested: []
+  version: 0.4.0
+  title: ""
+  date: 2026-12-14T10:39:05.976Z
+- commits:
     - subject: 'docs: Split debugging section and add "no drm device found"'
       hash: c483f4ada9f013777e12d690f8eed2380b24b861
       body: ""

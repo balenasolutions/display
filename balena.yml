@@ -1,6 +1,6 @@
 name: display
 type: sw.block
-version: 0.3.2
+version: 0.4.0
 description: "Hardware-accelerated Weston Wayland compositor block for balenaOS"
 post-provisioning: >-
   ## How to Use This Block
