@@ -158,6 +158,11 @@ services:
 > status. For custom multi-output layouts today, provide your own `weston.ini` via `WESTON_INI_PATH`
 > (see [Advanced Configuration](#advanced-configuration)).
 
+### Desktop mode panel
+
+In desktop mode with a panel (`DISPLAY_PANEL_POSITION` other than `none`), Weston shows a default
+**Terminal** launcher. `weston-terminal` is not included in this block, so the launcher does nothing.
+
 ## Advanced Configuration
 
 If the configurations provided does not suit your use case such as complex output management—such as requiring complex output management, multiple independent displays, or custom launchers—you must provide a custom `weston.ini` via a Dockerfile override.  
