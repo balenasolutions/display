@@ -14,8 +14,6 @@ services:
     devices:
       - /dev/input:/dev/input
       - /dev/uinput:/dev/uinput
-    labels:
-      io.balena.features.dbus: '1'
   tests:
     build: .
     environment:

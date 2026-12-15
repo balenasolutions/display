@@ -49,20 +49,77 @@ fi
 # ==============================================================================
 # STOP PLYMOUTH (Release DRM Master)
 # ==============================================================================
-# Plymouth holds the DRM lock on boot. We must tell it to quit so Weston can
-# take control of the graphics card.
-if [ -e /host/run/dbus/system_bus_socket ]; then
-    echo "Stopping Plymouth to release DRM lock..."
-    # We send the Quit command to Plymouth. 
-    # '|| true' ensures the script continues even if Plymouth is already stopped.
-    DBUS_SYSTEM_BUS_ADDRESS=unix:path=/host/run/dbus/system_bus_socket dbus-send \
-    --system \
-    --dest=org.freedesktop.systemd1 \
-    --type=method_call \
-    --print-reply /org/freedesktop/systemd1   \
-    org.freedesktop.systemd1.Manager.StartUnit string:"plymouth-quit.service" string:"replace"
+# Plymouth holds the DRM lock on boot (balenaOS removes plymouth-quit.service
+# from boot), so Weston can't become DRM master until Plymouth lets go.
+#
+# Switch the active VT away from Plymouth's tty1. Plymouth runs tty1 in
+# VT_PROCESS mode; when the kernel switches away it signals plymouthd, which
+# acks with VT_RELDISP and drops DRM master (ply-terminal.c,
+# renderers/drm/plugin.c on_active_vt_changed). Needs /dev/tty0, the target tty
+# and CAP_SYS_TTY_CONFIG. No host D-Bus.
+#
+# On Raspberry Pi, balenaOS builds Plymouth without its DRM renderer, so it
+# never holds DRM master and the switch isn't strictly needed there.
+
+# Target VT. Not 2-6: on development images systemd-logind starts a getty
+# (autovt@ttyN) on unused VTs 1-6 when they are switched to (NAutoVTs=6), and
+# that getty would vhangup() the VT under seatd.
+PLYMOUTH_TARGET_VT=7
+# Upper bound for the switch: VT_WAITACTIVE blocks until Plymouth acks.
+PLYMOUTH_SWITCH_TIMEOUT=10
+# Plymouth acks the switch first and calls drmDropMaster() right after, so give
+# it a moment before Weston opens card0.
+PLYMOUTH_SWITCH_SETTLE=1
+
+release_plymouth_vt() {
+    local vt="$PLYMOUTH_TARGET_VT" err current rc=0
+    if [ ! -c /dev/tty0 ] || [ ! -c "/dev/tty$vt" ]; then
+        echo "[WARN] /dev/tty0 or /dev/tty$vt not available; can't release Plymouth by VT switch."
+        return 1
+    fi
+    if ! command -v chvt >/dev/null 2>&1; then
+        echo "[WARN] chvt not found; can't release Plymouth by VT switch."
+        return 1
+    fi
+
+    # stdin is redirected because kbd tools try /proc/self/fd/0 first. Ttys are
+    # only opened in child processes: PID 1 is a session leader with no
+    # controlling tty, and opening a tty there without O_NOCTTY would make it
+    # our controlling tty.
+    current=$(fgconsole </dev/tty0 2>/dev/null || echo "?")
+    echo "Releasing Plymouth: switching from VT $current to VT $vt..."
+
+    # chvt = VT_ACTIVATE + VT_WAITACTIVE; both need CAP_SYS_TTY_CONFIG here.
+    err=$(timeout "$PLYMOUTH_SWITCH_TIMEOUT" chvt "$vt" </dev/tty0 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        if [ "$rc" -eq 124 ]; then
+            echo "[WARN] VT switch timed out after ${PLYMOUTH_SWITCH_TIMEOUT}s."
+        else
+            echo "[WARN] VT switch failed (exit $rc): $err"
+        fi
+        return 1
+    fi
+
+    current=$(fgconsole </dev/tty0 2>/dev/null || echo "?")
+    if [ "$current" != "$vt" ]; then
+        echo "[WARN] Active VT is '$current' after switching, expected $vt."
+        return 1
+    fi
+    sleep "$PLYMOUTH_SWITCH_SETTLE"
+}
+
+if release_plymouth_vt; then
+    # libseat's embedded seatd binds the VT we switched to: it sets KD_GRAPHICS
+    # and turns the VT keyboard off, so keystrokes don't reach the console.
+    export SEATD_VTBOUND=1
+    echo "Plymouth released (active VT $PLYMOUTH_TARGET_VT)."
 else
-    echo "[WARN] D-Bus socket not found. Ensure 'io.balena.features.dbus' label is set."
+    # Without a usable VT, a VT-bound seat never becomes active and Weston
+    # can't open the DRM device, so run the seat without a VT.
+    export SEATD_VTBOUND=0
+    echo "[WARN] Could not release Plymouth. Add 'cap_add: [SYS_TTY_CONFIG]' and the"
+    echo "       devices /dev/tty0 and /dev/tty$PLYMOUTH_TARGET_VT to the display service."
+    echo "       If Plymouth holds DRM master (x86), Weston will fail to open the display."
 fi
 
 # ==============================================================================
@@ -78,24 +135,32 @@ cleanup
 # ==============================================================================
 # UDEV 
 # ==============================================================================
-setup_devtmpfs() {
-	newdev=/tmp/dev
-	mkdir -p "$newdev"
-	mount -t devtmpfs none "$newdev"
-	mount --move /dev/console "$newdev/console"
-	mount --move /dev/mqueue "$newdev/mqueue"
-	mount --move /dev/pts "$newdev/pts"
-	mount --move /dev/shm "$newdev/shm"
-	umount /dev
-	mount --move "$newdev" /dev
-	ln -sf /dev/pts/ptmx /dev/ptmx
-}
-setup_devtmpfs
+# The in-container udev (fresh devtmpfs + udevd + coldplug) needs a privileged
+# container: the mount needs CAP_SYS_ADMIN and `udevadm trigger` writes to
+# /sys, which is read-only otherwise. Without it, devices passed with `devices:`
+# are still usable, but nothing plugged in later is picked up.
+if grep -qE '^[^ ]+ /sys sysfs rw[ ,]' /proc/mounts; then
+	setup_devtmpfs() {
+		newdev=/tmp/dev
+		mkdir -p "$newdev"
+		mount -t devtmpfs none "$newdev"
+		mount --move /dev/console "$newdev/console"
+		mount --move /dev/mqueue "$newdev/mqueue"
+		mount --move /dev/pts "$newdev/pts"
+		mount --move /dev/shm "$newdev/shm"
+		umount /dev
+		mount --move "$newdev" /dev
+		ln -sf /dev/pts/ptmx /dev/ptmx
+	}
+	setup_devtmpfs
 
-unshare --net /lib/systemd/systemd-udevd --daemon
-udevadm control --reload-rules
-udevadm trigger 
-udevadm settle
+	unshare --net /lib/systemd/systemd-udevd --daemon
+	udevadm control --reload-rules
+	udevadm trigger
+	udevadm settle
+else
+	echo "INFO: /sys is read-only (not privileged); skipping in-container udev."
+fi
 
 # Set up the directory structure and permissions
 echo "Setting up XDG_RUNTIME_DIR at $XDG_RUNTIME_DIR..."

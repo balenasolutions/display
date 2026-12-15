@@ -29,13 +29,16 @@ version: '2.1'
 services:
   display:
     image: bh.cr/balenasolutions/display-aarch64
-    privileged: true
     restart: always
-    network_mode: host
+    cap_add:
+      - SYS_TTY_CONFIG
+    devices:
+      - /dev/dri:/dev/dri
+      - /dev/input:/dev/input
+      - /dev/tty0:/dev/tty0
+      - /dev/tty7:/dev/tty7
     volumes:
       - display-socket:/run
-    labels:
-      io.balena.features.dbus: '1'
 
   your-app:
     build: ./your-app
@@ -70,13 +73,16 @@ version: '2.1'
 services:
   display:
     build: ./display
-    privileged: true
     restart: always
-    network_mode: host
+    cap_add:
+      - SYS_TTY_CONFIG
+    devices:
+      - /dev/dri:/dev/dri
+      - /dev/input:/dev/input
+      - /dev/tty0:/dev/tty0
+      - /dev/tty7:/dev/tty7
     volumes:
       - display-socket:/run
-    labels:
-      io.balena.features.dbus: '1'
 
   your-app:
     build: ./your-app
@@ -142,12 +148,8 @@ Example — a portrait kiosk on a 1080p panel rotated 90° clockwise:
 ```yaml
 services:
   display:
-    image: bh.cr/balenalabs/display-<arch>
-    privileged: true
-    volumes:
-      - display-socket:/run
-    labels:
-      io.balena.features.dbus: '1'
+    image: bh.cr/balenasolutions/display-<arch>
+    # cap_add, devices and volumes as in "How to Use This Block"
     environment:
       DISPLAY_ROTATION: 90
       DISPLAY_RESOLUTION: 1920x1080
@@ -193,7 +195,7 @@ This project uses a **block pattern**: a single `display` container runs the Wes
 - Runs the Weston compositor, managing graphics hardware directly via DRM
 - Creates a Wayland socket at `/run/user/0/wayland-0` for client connections
 - Handles GPU rendering through the DRM backend
-- Releases the Plymouth DRM lock on startup to ensure exclusive GPU access
+- Releases the boot splash (Plymouth) on startup by switching to `tty7`, so Weston gets the GPU
 
 ### **Your App** (Wayland Client)
 - Any Wayland-compatible application (GTK4, Qt, LVGL, OpenGL, etc.)
@@ -234,10 +236,17 @@ GPU acceleration is enabled through:
 2. **Mesa Graphics Libraries** — Provides OpenGL/Vulkan drivers
 
 ### Docker Privileges
-The display container requires:
-- `privileged: true` — DRM master access
-- `/dev/dri` — GPU device access
-- `io.balena.features.dbus: '1'` — D-Bus access (for stopping Plymouth)
+The display container doesn't need `privileged: true`, host networking or the `io.balena.features.dbus` label. It needs:
+
+| Setting | Why |
+|---|---|
+| `/dev/dri` | GPU access. Weston becomes DRM master without any extra capability. |
+| `/dev/input` | Keyboard, mouse and touch. Leave it out for display-only devices. |
+| `/dev/tty0`, `/dev/tty7` and `cap_add: [SYS_TTY_CONFIG]` | Releasing the boot splash (see below). |
+
+**Boot splash.** balenaOS shows its logo with Plymouth on `tty1`, and on x86 Plymouth holds the GPU until something stops it. On startup the block switches the active virtual terminal to `tty7`. Plymouth gives up the GPU when its terminal goes inactive, and Weston runs on `tty7`. Switching terminals needs `CAP_SYS_TTY_CONFIG`. VT 7 is used because development images may start a login prompt on VTs 1–6.
+
+**Input devices** are passed in when the container is created, so connect them before the display service starts. Devices plugged in later are only picked up with `privileged: true`, which lets the block run its own udev. `privileged: true` still works and needs none of the settings above.
 
 ## Debugging
 
@@ -249,9 +258,9 @@ Weston failed to start. Check the display service logs for the underlying error.
 
 GPU drivers are not installed or the hardware is not supported.
 
-### `[WARN] D-Bus socket not found`
+### `[WARN] Could not release Plymouth`
 
-The `io.balena.features.dbus: '1'` label is missing on the display service. Plymouth may still hold the DRM lock.
+The block couldn't switch to `tty7`, so on x86 the boot splash keeps the GPU and Weston can't open it. Add `cap_add: [SYS_TTY_CONFIG]` and the devices `/dev/tty0` and `/dev/tty7` to the display service (see [Docker Privileges](#docker-privileges)).
 
 ### `no drm device found`
 

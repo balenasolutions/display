@@ -117,8 +117,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 # weston-desktop-shell (DISPLAY_UX_MODE=desktop).
 RUN apt-get update -qq && \
     apt-get install -y --no-install-recommends \
-    dbus \
     gettext-base \
+    kbd \
     libcairo2 \
     libdisplay-info2 \
     libdrm2 \

@@ -3,13 +3,16 @@ version: '2.1'
 services:
   display:
     build: ./display
-    privileged: true
     restart: always
-    network_mode: host
+    cap_add:
+      - SYS_TTY_CONFIG
+    devices:
+      - /dev/dri:/dev/dri
+      - /dev/input:/dev/input
+      - /dev/tty0:/dev/tty0
+      - /dev/tty7:/dev/tty7
     volumes:
       - display-socket:/run
-    labels:
-      io.balena.features.dbus: '1'
 
   touchscreen-demo:
     build: ./
