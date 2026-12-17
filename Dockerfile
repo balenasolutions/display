@@ -149,6 +149,10 @@ RUN ldconfig && \
         | grep 'not found' && \
     weston --version
 
+# Unprivileged user Weston runs as after setup (COMPOSITOR_USER in entry.sh).
+RUN useradd --uid 1000 --user-group --no-create-home --home-dir /nonexistent \
+        --shell /usr/sbin/nologin weston
+
 # Setup Weston
 RUN mkdir -p /etc/weston/templates
 COPY weston-templates/ /etc/weston/templates/

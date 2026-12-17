@@ -8,6 +8,10 @@ set -e
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/0}"
 SOCKET_NAME="${SOCKET_NAME:-wayland-0}"
 WESTON_DEBUG="${WESTON_DEBUG:-false}"
+# User Weston runs as after setup. "root" keeps Weston as root. A privileged
+# container always runs Weston as root (see LAUNCH WESTON).
+COMPOSITOR_USER="${COMPOSITOR_USER:-weston}"
+
 # Docker mounts /sys read-only unless the container is privileged.
 if [ -w /sys ]; then
     PRIVILEGED=true
@@ -247,7 +251,47 @@ if [ "$WESTON_DEBUG" == "true" ]; then
     weston --version > "$XDG_RUNTIME_DIR/weston_version.txt" 2>&1
 fi
 
-echo "--- LAUNCHING WESTON ---"
-echo "Command: exec weston $ARGS"
+# ==============================================================================
+# LAUNCH WESTON
+# ==============================================================================
+# Everything above needs root (VT switch, udev data). Weston only needs to open
+# the DRM, input and VT devices, plus CAP_SYS_TTY_CONFIG so libseat's embedded
+# seatd can manage the VT it is bound to (the kernel requires it for VT ioctls
+# on a tty that isn't the caller's controlling tty).
+#
+# A privileged container runs Weston as root: there /dev is the host's devtmpfs
+# (see UDEV), and handing devices to another user would change the host's.
+if [ "$PRIVILEGED" = true ] || [ "$COMPOSITOR_USER" = root ]; then
+    echo "--- LAUNCHING WESTON as root ---"
+    echo "Command: exec weston $ARGS"
+    exec weston $ARGS
+fi
 
-exec weston $ARGS
+uid=$(id -u "$COMPOSITOR_USER")
+gid=$(id -g "$COMPOSITOR_USER")
+
+# Hand the container's copies of the devices to the compositor user.
+for node in /dev/dri/* /dev/input/event* /dev/tty0 "/dev/tty$PLYMOUTH_TARGET_VT"; do
+    if [ -c "$node" ]; then
+        chown "$uid:$gid" "$node"
+    fi
+done
+chown -R "$uid:$gid" "$XDG_RUNTIME_DIR"
+
+if ! setpriv --reuid "$uid" --regid "$gid" --clear-groups test -r "$CONFIG_FILE"; then
+    echo "[WARN] $CONFIG_FILE isn't readable by $COMPOSITOR_USER. Make it world-readable or set COMPOSITOR_USER=root."
+fi
+
+# Keep CAP_SYS_TTY_CONFIG only when seatd is bound to a VT. It must be in the
+# bounding, inheritable and ambient sets to survive the switch to a non-root
+# user; --no-new-privs stops Weston from gaining anything back.
+if [ "$SEATD_VTBOUND" = 1 ]; then
+    caps="-all,+sys_tty_config"
+else
+    caps="-all"
+fi
+
+echo "--- LAUNCHING WESTON as $COMPOSITOR_USER (capabilities: $caps) ---"
+exec setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs \
+    --bounding-set "$caps" --inh-caps "$caps" --ambient-caps "$caps" \
+    env HOME="$XDG_RUNTIME_DIR" weston $ARGS

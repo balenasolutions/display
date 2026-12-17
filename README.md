@@ -115,6 +115,7 @@ You can configure Weston sections and keys using the following environment varia
 | `XDG_RUNTIME_DIR`               | valid directory path                  | `/run/user/0` | Directory where the Wayland socket is created.                                                                         |
 | `SOCKET_NAME`                   | [String] (e.g., `wayland-0`, `wayland-1`) | `wayland-0`   | Name of the Wayland socket                                                                                             |
 | `WESTON_DEBUG`                  | true, false                           | `false`       | Enable debug mode                                                                                                      |
+| `COMPOSITOR_USER` | user name in the image, or `root` | `weston` (uid 1000) | User Weston runs as after the block's setup. `root` keeps Weston as root. A privileged container always runs Weston as root (see [Docker Privileges](#docker-privileges)). |
 | `WESTON_INI_PATH` |   Absolute path to a custom `weston.ini` file | - | When this variable is set and the file is present, Weston will be launched directly using the provided file. Consequently any other `DISPLAY_*` environment variables defined for the container will be ignored. |
 | `DISPLAY_UX_MODE`           | `desktop`, `kiosk`       | `kiosk`         | Sets the user interface mode. Use `kiosk` for a single full-screen application(ideal for embedded use cases), or `desktop` for a multi-window environment. |
 | `DISPLAY_IDLE_TIMEOUT`       | [Integer] (seconds)                   |             `0` | Time in seconds before the display enters an inactive mode and blanks the screen. 0 disables the idle timeout.  *Note: Only applicable when `DISPLAY_UX_MODE=desktop`.*  |
@@ -245,6 +246,8 @@ The display container doesn't need `privileged: true`, host networking or the `i
 | `/dev/tty0`, `/dev/tty7` and `cap_add: [SYS_TTY_CONFIG]` | Releasing the boot splash (see below). |
 
 **Boot splash.** balenaOS shows its logo with Plymouth on `tty1`, and on x86 Plymouth holds the GPU until something stops it. On startup the block switches the active virtual terminal to `tty7`. Plymouth gives up the GPU when its terminal goes inactive, and Weston runs on `tty7`. Switching terminals needs `CAP_SYS_TTY_CONFIG`. VT 7 is used because development images may start a login prompt on VTs 1–6.
+
+**Weston runs as a normal user.** The block does its setup as root (switching terminals, detecting input devices), then gives the container's copies of the GPU, input and terminal devices to the `weston` user (uid 1000) and starts Weston as that user. Weston keeps only `CAP_SYS_TTY_CONFIG`, which it needs to manage `tty7`, and can't gain privileges back. Host devices aren't changed. A custom `WESTON_INI_PATH` file must be readable by that user. Set `COMPOSITOR_USER=root` to keep Weston as root. With `privileged: true` Weston always runs as root, because the block then uses the host's device filesystem.
 
 **Input devices.** `privileged: true` is required if you need dynamic hotplugging. Without it, the input devices connected when the block starts are detected, and anything plugged in later needs a block restart to be picked up. `privileged: true` still works and needs none of the settings above.
 
