@@ -82,13 +82,9 @@ PLYMOUTH_SWITCH_TIMEOUT=10
 PLYMOUTH_SWITCH_SETTLE=1
 
 release_plymouth_vt() {
-    local vt="$PLYMOUTH_TARGET_VT" err current rc=0
+    local vt="$PLYMOUTH_TARGET_VT"
     if [ ! -c /dev/tty0 ] || [ ! -c "/dev/tty$vt" ]; then
         echo "[WARN] /dev/tty0 or /dev/tty$vt not available; can't release Plymouth by VT switch."
-        return 1
-    fi
-    if ! command -v chvt >/dev/null 2>&1; then
-        echo "[WARN] chvt not found; can't release Plymouth by VT switch."
         return 1
     fi
 
@@ -96,23 +92,12 @@ release_plymouth_vt() {
     # only opened in child processes: PID 1 is a session leader with no
     # controlling tty, and opening a tty there without O_NOCTTY would make it
     # our controlling tty.
-    current=$(fgconsole </dev/tty0 2>/dev/null || echo "?")
-    echo "Releasing Plymouth: switching from VT $current to VT $vt..."
+    echo "Releasing Plymouth: switching from VT $(fgconsole </dev/tty0) to VT $vt..."
 
-    # chvt = VT_ACTIVATE + VT_WAITACTIVE; both need CAP_SYS_TTY_CONFIG here.
-    err=$(timeout "$PLYMOUTH_SWITCH_TIMEOUT" chvt "$vt" </dev/tty0 2>&1) || rc=$?
-    if [ "$rc" -ne 0 ]; then
-        if [ "$rc" -eq 124 ]; then
-            echo "[WARN] VT switch timed out after ${PLYMOUTH_SWITCH_TIMEOUT}s."
-        else
-            echo "[WARN] VT switch failed (exit $rc): $err"
-        fi
-        return 1
-    fi
-
-    current=$(fgconsole </dev/tty0 2>/dev/null || echo "?")
-    if [ "$current" != "$vt" ]; then
-        echo "[WARN] Active VT is '$current' after switching, expected $vt."
+    # chvt = VT_ACTIVATE + VT_WAITACTIVE, so it returns once VT $vt is active.
+    # Both need CAP_SYS_TTY_CONFIG here.
+    if ! timeout "$PLYMOUTH_SWITCH_TIMEOUT" chvt "$vt" </dev/tty0; then
+        echo "[WARN] VT switch failed or took longer than ${PLYMOUTH_SWITCH_TIMEOUT}s."
         return 1
     fi
     sleep "$PLYMOUTH_SWITCH_SETTLE"
