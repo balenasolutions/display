@@ -8,6 +8,16 @@ set -e
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/0}"
 SOCKET_NAME="${SOCKET_NAME:-wayland-0}"
 WESTON_DEBUG="${WESTON_DEBUG:-false}"
+# User Weston runs as after setup. "root" keeps Weston as root. A privileged
+# container always runs Weston as root (see LAUNCH WESTON).
+COMPOSITOR_USER="${COMPOSITOR_USER:-weston}"
+
+# Docker mounts /sys read-only unless the container is privileged.
+if [ -w /sys ]; then
+    PRIVILEGED=true
+else
+    PRIVILEGED=false
+fi
 
 # Load Weston configuration defaults from weston-env-defaults.sh
 source /etc/weston/weston-env-defaults.sh
@@ -49,20 +59,62 @@ fi
 # ==============================================================================
 # STOP PLYMOUTH (Release DRM Master)
 # ==============================================================================
-# Plymouth holds the DRM lock on boot. We must tell it to quit so Weston can
-# take control of the graphics card.
-if [ -e /host/run/dbus/system_bus_socket ]; then
-    echo "Stopping Plymouth to release DRM lock..."
-    # We send the Quit command to Plymouth. 
-    # '|| true' ensures the script continues even if Plymouth is already stopped.
-    DBUS_SYSTEM_BUS_ADDRESS=unix:path=/host/run/dbus/system_bus_socket dbus-send \
-    --system \
-    --dest=org.freedesktop.systemd1 \
-    --type=method_call \
-    --print-reply /org/freedesktop/systemd1   \
-    org.freedesktop.systemd1.Manager.StartUnit string:"plymouth-quit.service" string:"replace"
+# Plymouth holds the DRM lock on boot (balenaOS removes plymouth-quit.service
+# from boot), so Weston can't become DRM master until Plymouth lets go.
+#
+# Switch the active VT away from Plymouth's tty1. Plymouth runs tty1 in
+# VT_PROCESS mode; when the kernel switches away it signals plymouthd, which
+# acks with VT_RELDISP and drops DRM master (ply-terminal.c,
+# renderers/drm/plugin.c on_active_vt_changed). Needs /dev/tty0, the target tty
+# and CAP_SYS_TTY_CONFIG. No host D-Bus.
+#
+# On Raspberry Pi, balenaOS builds Plymouth without its DRM renderer, so it
+# never holds DRM master and the switch isn't strictly needed there.
+
+# Target VT. Not 2-6: on development images systemd-logind starts a getty
+# (autovt@ttyN) on unused VTs 1-6 when they are switched to (NAutoVTs=6), and
+# that getty would vhangup() the VT under seatd.
+PLYMOUTH_TARGET_VT=7
+# Upper bound for the switch: VT_WAITACTIVE blocks until Plymouth acks.
+PLYMOUTH_SWITCH_TIMEOUT=10
+# Plymouth acks the switch first and calls drmDropMaster() right after, so give
+# it a moment before Weston opens card0.
+PLYMOUTH_SWITCH_SETTLE=1
+
+release_plymouth_vt() {
+    local vt="$PLYMOUTH_TARGET_VT"
+    if [ ! -c /dev/tty0 ] || [ ! -c "/dev/tty$vt" ]; then
+        echo "[WARN] /dev/tty0 or /dev/tty$vt not available; can't release Plymouth by VT switch."
+        return 1
+    fi
+
+    # stdin is redirected because kbd tools try /proc/self/fd/0 first. Ttys are
+    # only opened in child processes: PID 1 is a session leader with no
+    # controlling tty, and opening a tty there without O_NOCTTY would make it
+    # our controlling tty.
+    echo "Releasing Plymouth: switching from VT $(fgconsole </dev/tty0) to VT $vt..."
+
+    # chvt = VT_ACTIVATE + VT_WAITACTIVE, so it returns once VT $vt is active.
+    # Both need CAP_SYS_TTY_CONFIG here.
+    if ! timeout "$PLYMOUTH_SWITCH_TIMEOUT" chvt "$vt" </dev/tty0; then
+        echo "[WARN] VT switch failed or took longer than ${PLYMOUTH_SWITCH_TIMEOUT}s."
+        return 1
+    fi
+    sleep "$PLYMOUTH_SWITCH_SETTLE"
+}
+
+if release_plymouth_vt; then
+    # libseat's embedded seatd binds the VT we switched to: it sets KD_GRAPHICS
+    # and turns the VT keyboard off, so keystrokes don't reach the console.
+    export SEATD_VTBOUND=1
+    echo "Plymouth released (active VT $PLYMOUTH_TARGET_VT)."
 else
-    echo "[WARN] D-Bus socket not found. Ensure 'io.balena.features.dbus' label is set."
+    # Without a usable VT, a VT-bound seat never becomes active and Weston
+    # can't open the DRM device, so run the seat without a VT.
+    export SEATD_VTBOUND=0
+    echo "[WARN] Could not release Plymouth. Add 'cap_add: [SYS_TTY_CONFIG]' and the"
+    echo "       devices /dev/tty0 and /dev/tty$PLYMOUTH_TARGET_VT to the display service."
+    echo "       If Plymouth holds DRM master (x86), Weston will fail to open the display."
 fi
 
 # ==============================================================================
@@ -78,6 +130,16 @@ cleanup
 # ==============================================================================
 # UDEV 
 # ==============================================================================
+# Weston's input library, libinput, only uses input devices that udev has
+# described in /run/udev/data.
+#
+# Privileged: run our own udev on a fresh devtmpfs, so devices plugged in later
+# are picked up too.
+#
+# Not privileged: /sys is read-only and the devtmpfs mount isn't allowed, so
+# udev can't run. Write the udev entries for the input devices we were given
+# instead. `udevadm test-builtin input_id` only reads /sys and prints the same
+# ID_INPUT* properties udev would set. Devices plugged in later need a restart.
 setup_devtmpfs() {
 	newdev=/tmp/dev
 	mkdir -p "$newdev"
@@ -90,12 +152,40 @@ setup_devtmpfs() {
 	mount --move "$newdev" /dev
 	ln -sf /dev/pts/ptmx /dev/ptmx
 }
-setup_devtmpfs
 
-unshare --net /lib/systemd/systemd-udevd --daemon
-udevadm control --reload-rules
-udevadm trigger 
-udevadm settle
+write_udev_input_entries() {
+	local db=/run/udev/data node sys devnum props
+	mkdir -p "$db"
+	rm -f "$db"/c13:*    # entries from a previous start (13 = input devices)
+	for node in /dev/input/event*; do
+		[ -c "$node" ] || continue
+		sys=/sys/class/input/$(basename "$node")
+		devnum=$(cat "$sys/dev")    # major:minor
+		props=$(udevadm test-builtin input_id "$sys" 2>/dev/null | grep '^ID_INPUT' || true)
+		[ -n "$props" ] || continue
+		# udev database format: I = when udev processed the device (usec),
+		# E = a property, G/Q = tags (seat), V = format version.
+		{
+			echo "I:$(date +%s)000000"
+			echo "$props" | sed 's/^/E:/'
+			echo "G:seat"
+			echo "Q:seat"
+			echo "V:1"
+		} >"$db/c$devnum"
+		echo "INFO: registered input device $node: $(echo "$props" | tr '\n' ' ')"
+	done
+}
+
+if [ "$PRIVILEGED" = true ]; then
+	setup_devtmpfs
+	unshare --net /lib/systemd/systemd-udevd --daemon
+	udevadm control --reload-rules
+	udevadm trigger
+	udevadm settle
+else
+	echo "INFO: Not privileged; registering input devices without udev."
+	write_udev_input_entries
+fi
 
 # Set up the directory structure and permissions
 echo "Setting up XDG_RUNTIME_DIR at $XDG_RUNTIME_DIR..."
@@ -146,7 +236,47 @@ if [ "$WESTON_DEBUG" == "true" ]; then
     weston --version > "$XDG_RUNTIME_DIR/weston_version.txt" 2>&1
 fi
 
-echo "--- LAUNCHING WESTON ---"
-echo "Command: exec weston $ARGS"
+# ==============================================================================
+# LAUNCH WESTON
+# ==============================================================================
+# Everything above needs root (VT switch, udev data). Weston only needs to open
+# the DRM, input and VT devices, plus CAP_SYS_TTY_CONFIG so libseat's embedded
+# seatd can manage the VT it is bound to (the kernel requires it for VT ioctls
+# on a tty that isn't the caller's controlling tty).
+#
+# A privileged container runs Weston as root: there /dev is the host's devtmpfs
+# (see UDEV), and handing devices to another user would change the host's.
+if [ "$PRIVILEGED" = true ] || [ "$COMPOSITOR_USER" = root ]; then
+    echo "--- LAUNCHING WESTON as root ---"
+    echo "Command: exec weston $ARGS"
+    exec weston $ARGS
+fi
 
-exec weston $ARGS
+uid=$(id -u "$COMPOSITOR_USER")
+gid=$(id -g "$COMPOSITOR_USER")
+
+# Hand the container's copies of the devices to the compositor user.
+for node in /dev/dri/* /dev/input/event* /dev/tty0 "/dev/tty$PLYMOUTH_TARGET_VT"; do
+    if [ -c "$node" ]; then
+        chown "$uid:$gid" "$node"
+    fi
+done
+chown -R "$uid:$gid" "$XDG_RUNTIME_DIR"
+
+if ! setpriv --reuid "$uid" --regid "$gid" --clear-groups test -r "$CONFIG_FILE"; then
+    echo "[WARN] $CONFIG_FILE isn't readable by $COMPOSITOR_USER. Make it world-readable or set COMPOSITOR_USER=root."
+fi
+
+# Keep CAP_SYS_TTY_CONFIG only when seatd is bound to a VT. It must be in the
+# bounding, inheritable and ambient sets to survive the switch to a non-root
+# user; --no-new-privs stops Weston from gaining anything back.
+if [ "$SEATD_VTBOUND" = 1 ]; then
+    caps="-all,+sys_tty_config"
+else
+    caps="-all"
+fi
+
+echo "--- LAUNCHING WESTON as $COMPOSITOR_USER (capabilities: $caps) ---"
+exec setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs \
+    --bounding-set "$caps" --inh-caps "$caps" --ambient-caps "$caps" \
+    env HOME="$XDG_RUNTIME_DIR" weston $ARGS

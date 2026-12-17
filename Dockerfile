@@ -117,8 +117,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 # weston-desktop-shell (DISPLAY_UX_MODE=desktop).
 RUN apt-get update -qq && \
     apt-get install -y --no-install-recommends \
-    dbus \
     gettext-base \
+    kbd \
     libcairo2 \
     libdisplay-info2 \
     libdrm2 \
@@ -148,6 +148,10 @@ RUN ldconfig && \
           /usr/local/lib/libweston-16/*.so /usr/local/lib/weston/*.so \
         | grep 'not found' && \
     weston --version
+
+# Unprivileged user Weston runs as after setup (COMPOSITOR_USER in entry.sh).
+RUN useradd --uid 1000 --user-group --no-create-home --home-dir /nonexistent \
+        --shell /usr/sbin/nologin weston
 
 # Setup Weston
 RUN mkdir -p /etc/weston/templates
