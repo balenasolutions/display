@@ -8,6 +8,12 @@ set -e
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/0}"
 SOCKET_NAME="${SOCKET_NAME:-wayland-0}"
 WESTON_DEBUG="${WESTON_DEBUG:-false}"
+# Docker mounts /sys read-only unless the container is privileged.
+if [ -w /sys ]; then
+    PRIVILEGED=true
+else
+    PRIVILEGED=false
+fi
 
 # Load Weston configuration defaults from weston-env-defaults.sh
 source /etc/weston/weston-env-defaults.sh
@@ -135,31 +141,61 @@ cleanup
 # ==============================================================================
 # UDEV 
 # ==============================================================================
-# The in-container udev (fresh devtmpfs + udevd + coldplug) needs a privileged
-# container: the mount needs CAP_SYS_ADMIN and `udevadm trigger` writes to
-# /sys, which is read-only otherwise. Without it, devices passed with `devices:`
-# are still usable, but nothing plugged in later is picked up.
-if grep -qE '^[^ ]+ /sys sysfs rw[ ,]' /proc/mounts; then
-	setup_devtmpfs() {
-		newdev=/tmp/dev
-		mkdir -p "$newdev"
-		mount -t devtmpfs none "$newdev"
-		mount --move /dev/console "$newdev/console"
-		mount --move /dev/mqueue "$newdev/mqueue"
-		mount --move /dev/pts "$newdev/pts"
-		mount --move /dev/shm "$newdev/shm"
-		umount /dev
-		mount --move "$newdev" /dev
-		ln -sf /dev/pts/ptmx /dev/ptmx
-	}
-	setup_devtmpfs
+# Weston's input library, libinput, only uses input devices that udev has
+# described in /run/udev/data.
+#
+# Privileged: run our own udev on a fresh devtmpfs, so devices plugged in later
+# are picked up too.
+#
+# Not privileged: /sys is read-only and the devtmpfs mount isn't allowed, so
+# udev can't run. Write the udev entries for the input devices we were given
+# instead. `udevadm test-builtin input_id` only reads /sys and prints the same
+# ID_INPUT* properties udev would set. Devices plugged in later need a restart.
+setup_devtmpfs() {
+	newdev=/tmp/dev
+	mkdir -p "$newdev"
+	mount -t devtmpfs none "$newdev"
+	mount --move /dev/console "$newdev/console"
+	mount --move /dev/mqueue "$newdev/mqueue"
+	mount --move /dev/pts "$newdev/pts"
+	mount --move /dev/shm "$newdev/shm"
+	umount /dev
+	mount --move "$newdev" /dev
+	ln -sf /dev/pts/ptmx /dev/ptmx
+}
 
+write_udev_input_entries() {
+	local db=/run/udev/data node sys devnum props
+	mkdir -p "$db"
+	rm -f "$db"/c13:*    # entries from a previous start (13 = input devices)
+	for node in /dev/input/event*; do
+		[ -c "$node" ] || continue
+		sys=/sys/class/input/$(basename "$node")
+		devnum=$(cat "$sys/dev")    # major:minor
+		props=$(udevadm test-builtin input_id "$sys" 2>/dev/null | grep '^ID_INPUT' || true)
+		[ -n "$props" ] || continue
+		# udev database format: I = when udev processed the device (usec),
+		# E = a property, G/Q = tags (seat), V = format version.
+		{
+			echo "I:$(date +%s)000000"
+			echo "$props" | sed 's/^/E:/'
+			echo "G:seat"
+			echo "Q:seat"
+			echo "V:1"
+		} >"$db/c$devnum"
+		echo "INFO: registered input device $node: $(echo "$props" | tr '\n' ' ')"
+	done
+}
+
+if [ "$PRIVILEGED" = true ]; then
+	setup_devtmpfs
 	unshare --net /lib/systemd/systemd-udevd --daemon
 	udevadm control --reload-rules
 	udevadm trigger
 	udevadm settle
 else
-	echo "INFO: /sys is read-only (not privileged); skipping in-container udev."
+	echo "INFO: Not privileged; registering input devices without udev."
+	write_udev_input_entries
 fi
 
 # Set up the directory structure and permissions

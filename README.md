@@ -246,7 +246,7 @@ The display container doesn't need `privileged: true`, host networking or the `i
 
 **Boot splash.** balenaOS shows its logo with Plymouth on `tty1`, and on x86 Plymouth holds the GPU until something stops it. On startup the block switches the active virtual terminal to `tty7`. Plymouth gives up the GPU when its terminal goes inactive, and Weston runs on `tty7`. Switching terminals needs `CAP_SYS_TTY_CONFIG`. VT 7 is used because development images may start a login prompt on VTs 1–6.
 
-**Input devices** are passed in when the container is created, so connect them before the display service starts. Devices plugged in later are only picked up with `privileged: true`, which lets the block run its own udev. `privileged: true` still works and needs none of the settings above.
+**Input devices.** `privileged: true` is required if you need dynamic hotplugging. Without it, the input devices connected when the block starts are detected, and anything plugged in later needs a block restart to be picked up. `privileged: true` still works and needs none of the settings above.
 
 ## Debugging
 
